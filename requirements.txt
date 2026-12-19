@@ -1,0 +1,9 @@
+# Core — the app runs (orb, panel, text chat, laptop control) with only these.
+PySide6>=6.6
+psutil>=5.9
+Pillow>=10.0
+pyautogui>=0.9.54
+Send2Trash>=1.8
+keyring>=24.0
+pywin32>=306; sys_platform == "win32"
+pycaw>=20230407; sys_platform == "win32"
