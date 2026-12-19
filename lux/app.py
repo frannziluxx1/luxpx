@@ -123,6 +123,9 @@ class Controller(QObject):
         self.tts = TextToSpeech(self.config)
         self.confirm_bridge = ConfirmBridge()
         self._busy = threading.Lock()
+        # Serialises AI answers so a typed question can never overlap a
+        # voice conversation (and its TTS) already in progress.
+        self._answer_lock = threading.Lock()
         self._conversation_active = False
 
         self.orb = OrbWidget()
@@ -238,24 +241,30 @@ class Controller(QObject):
     # ------------------------------------------------------------------
     def handle_text(self, text: str) -> None:
         self.user_said.emit(text)
-        threading.Thread(target=self._answer, args=(text, False),
+        # Typed questions get spoken replies too: whether LUX speaks is
+        # governed by the "Speak replies aloud" setting, not by whether
+        # the question arrived by voice or keyboard. (This used to pass
+        # False, so AI responses were shown but never sent to Piper —
+        # only the greeting, which calls _speak directly, was heard.)
+        threading.Thread(target=self._answer, args=(text,),
                          name="lux-answer", daemon=True).start()
 
-    def _answer(self, text: str, spoken: bool) -> str:
-        self.state_changed.emit(OrbState.THINKING)
-        self.status_changed.emit("Thinking…")
-        try:
-            reply = self.engine.handle(text, self.confirm_bridge.ask)
-        except Exception as exc:  # engine already guards; belt and braces
-            log.exception("engine failure")
-            reply = f"Something went wrong: {exc}"
-        if reply:
-            self.lux_said.emit(reply)
-            if spoken and self.config.speak_responses:
-                self._speak(reply)
-        self.state_changed.emit(OrbState.IDLE)
-        self.status_changed.emit("Ready")
-        return reply
+    def _answer(self, text: str) -> str:
+        with self._answer_lock:
+            self.state_changed.emit(OrbState.THINKING)
+            self.status_changed.emit("Thinking…")
+            try:
+                reply = self.engine.handle(text, self.confirm_bridge.ask)
+            except Exception as exc:  # engine already guards; belt and braces
+                log.exception("engine failure")
+                reply = f"Something went wrong: {exc}"
+            if reply:
+                self.lux_said.emit(reply)
+                if self.config.speak_responses:
+                    self._speak(reply)
+            self.state_changed.emit(OrbState.IDLE)
+            self.status_changed.emit("Ready")
+            return reply
 
     def _speak(self, text: str) -> None:
         self.state_changed.emit(OrbState.SPEAKING)
@@ -315,7 +324,7 @@ class Controller(QObject):
                     if self.config.speak_responses:
                         self._speak(reply)
                     break
-                self._answer(text, spoken=True)
+                self._answer(text)
                 if not self.config.follow_up_listening:
                     break
         finally:

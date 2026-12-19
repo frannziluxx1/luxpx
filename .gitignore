@@ -1,4 +1,4 @@
-﻿.venv/
+.venv/
 __pycache__/
 *.py[cod]
 .env
@@ -8,4 +8,12 @@ models/
 downloads/
 dist/
 build/
+Output/
 *.log
+# Local settings, memory and downloaded voice models never go to Git
+config.json
+lux.db
+*.onnx
+*.onnx.json
+piper/
+vosk-model-*/

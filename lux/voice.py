@@ -136,11 +136,54 @@ class SpeechToText:
 # --------------------------------------------------------------------------
 def clean_for_speech(text: str) -> str:
     text = re.sub(r"```.*?```", " code block omitted. ", text, flags=re.DOTALL)
-    text = re.sub(r"[*_`#>]", "", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+|www\.\S+", "link", text)
+    text = re.sub(r"[*_`#>]", "", text)
     text = re.sub(r"^\s*[•\-]\s*", "", text, flags=re.MULTILINE)
+    # Drop emoji / pictographs Piper cannot pronounce.
+    text = re.sub(
+        r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text
+    )
     text = re.sub(r"\s+", " ", text)
     return text.strip()
+
+
+def split_for_speech(text: str, max_chars: int = 280) -> list[str]:
+    """Split a reply into sentence-sized chunks for TTS.
+
+    AI replies can be far longer than the greeting. Synthesising and
+    playing them chunk by chunk keeps Piper reliable on long text,
+    starts speaking sooner, and lets interruption land between chunks
+    instead of after one huge utterance.
+    """
+    text = text.strip()
+    if not text:
+        return []
+    sentences = re.findall(r"[^.!?…]+[.!?…]*\s*", text)
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        # Hard-wrap any single sentence longer than the limit.
+        while len(sentence) > max_chars:
+            cut = sentence.rfind(" ", 0, max_chars)
+            if cut <= 0:
+                cut = max_chars
+            piece, sentence = sentence[:cut].strip(), sentence[cut:].strip()
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(piece)
+        if current and len(current) + 1 + len(sentence) > max_chars:
+            chunks.append(current)
+            current = sentence
+        else:
+            current = f"{current} {sentence}".strip()
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 class TextToSpeech:
@@ -150,11 +193,23 @@ class TextToSpeech:
         self.config = config
         self._process: subprocess.Popen | None = None
         self._lock = threading.Lock()
+        # Serialises utterances: a new speak() waits for the current one
+        # to finish or be interrupted via stop(), never overlaps it.
+        self._speak_lock = threading.Lock()
         self._stop_requested = threading.Event()
+        self._speaking = False
+        # Bumped by stop(); lets a queued utterance notice it was
+        # interrupted before it started instead of speaking anyway.
+        self._generation = 0
 
     @property
     def speaking(self) -> bool:
-        return self._process is not None and self._process.poll() is None
+        # True for the whole utterance — Piper synthesis AND WAV playback.
+        # (Checking only the synthesis process made interruption during
+        # playback unreliable, because that process has already exited.)
+        return self._speaking or (
+            self._process is not None and self._process.poll() is None
+        )
 
     def _use_piper(self) -> bool:
         if self.config.tts_engine == "sapi":
@@ -167,20 +222,33 @@ class TextToSpeech:
 
     def speak(self, text: str) -> None:
         """Blocking; call from a worker thread. stop() interrupts it."""
-        text = clean_for_speech(text)
-        if not text:
+        chunks = split_for_speech(clean_for_speech(text))
+        if not chunks:
             return
-        self.stop()
-        self._stop_requested.clear()
-        if self._use_piper():
-            self._speak_piper(text)
-        elif IS_WINDOWS:
-            self._speak_sapi(text)
-        else:
-            self._speak_espeak(text)
+        generation = self._generation
+        with self._speak_lock:
+            if generation != self._generation:
+                return  # interrupted while queued behind another utterance
+            self._stop_requested.clear()
+            self._speaking = True
+            try:
+                for chunk in chunks:
+                    if (self._stop_requested.is_set()
+                            or generation != self._generation):
+                        break
+                    if self._use_piper():
+                        self._speak_piper(chunk)
+                    elif IS_WINDOWS:
+                        self._speak_sapi(chunk)
+                    else:
+                        self._speak_espeak(chunk)
+            finally:
+                self._speaking = False
 
     def stop(self) -> None:
+        self._generation += 1
         self._stop_requested.set()
+        self._speaking = False
         with self._lock:
             process, self._process = self._process, None
         if process is not None and process.poll() is None:
@@ -200,21 +268,30 @@ class TextToSpeech:
                 argv,
                 stdin=subprocess.PIPE if stdin_text is not None else None,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 creationflags=_NO_WINDOW,
             )
             process = self._process
         try:
-            process.communicate(
+            _stdout, stderr = process.communicate(
                 input=stdin_text.encode("utf-8") if stdin_text else None,
                 timeout=120,
             )
         except subprocess.TimeoutExpired:
             process.kill()
+            process.wait()
+            raise VoiceError(f"{Path(argv[0]).name} timed out while speaking.")
         finally:
             with self._lock:
                 if self._process is process:
                     self._process = None
+        # Surface synthesis failures instead of failing silently — a
+        # Piper error on an AI reply must be visible, not just unheard.
+        # (A non-zero exit caused by stop() killing the process is fine.)
+        if process.returncode not in (0, None) and not self._stop_requested.is_set():
+            detail = (stderr or b"").decode("utf-8", "replace").strip()
+            tail = detail.splitlines()[-1] if detail else f"exit code {process.returncode}"
+            raise VoiceError(f"{Path(argv[0]).name} failed: {tail}")
 
     def _speak_piper(self, text: str) -> None:
         exe = self.config.resolved_piper_exe()
@@ -229,8 +306,13 @@ class TextToSpeech:
         try:
             self._run([str(exe), "--model", str(voice),
                        "--output_file", str(wav_path)], stdin_text=text)
-            if self._stop_requested.is_set() or not wav_path.exists():
+            if self._stop_requested.is_set():
                 return
+            if not wav_path.exists() or wav_path.stat().st_size <= 44:
+                raise VoiceError(
+                    "Piper produced no audio for that reply. "
+                    "Check the voice model in Settings."
+                )
             if IS_WINDOWS:
                 import winsound
 
